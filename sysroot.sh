@@ -55,7 +55,7 @@ for target in "${targets[@]}"; do
 			declare triplet='armv6-unknown-netbsdelf-eabihf';;
 	esac
 	
-	declare netbsd_version='10.1'
+	declare netbsd_version='11.0'
 	
 	declare url="https://ftp.netbsd.org/pub/NetBSD/NetBSD-${netbsd_version}/${target}/binary/sets"
 	
