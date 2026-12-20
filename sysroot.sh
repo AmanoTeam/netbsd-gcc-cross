@@ -3,7 +3,7 @@
 set -eu
 
 declare -r workdir="${PWD}"
-declare -r temporary_directory='/tmp/netbsd-sysroot'
+declare -r temporary_directory='/var/tmp/netbsd-sysroot'
 
 declare -ra targets=(
 	# 'hpcsh'
