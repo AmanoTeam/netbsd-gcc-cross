@@ -107,6 +107,33 @@ declare -r \
 	build_type \
 	is_native
 
+declare exe=''
+declare dll='.so'
+declare build_nz='1'
+
+if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+	exe='.exe'
+	dll='.dll'
+	build_nz='0'
+fi
+
+function replace_symlinks() {
+	echo "Removing symlinks from '${1}'"
+	
+	while read source; do
+		if [[ "${source}" = *'ldscripts'* ]]; then
+			continue
+		fi
+		
+		destination="$(readlink "${source}")"
+		
+		echo "Replacing symlink at '${source}' with a linker script"
+		
+		unlink "${source}"
+		echo "INPUT(${destination})" > "${source}"
+	done <<< "$(find "${1}/lib" -type 'l')"
+}
+
 if ! [ -f "${gmp_tarball}" ]; then
 	curl \
 		--url 'https://github.com/AmanoTeam/gmplib-snapshots/releases/latest/download/gmp.tar.xz' \
@@ -264,6 +291,11 @@ if ! [ -f "${zlib_tarball}" ]; then
 		--directory="$(dirname "${zlib_directory}")" \
 		--extract \
 		--file="${zlib_tarball}"
+	
+	sed \
+		--in-place \
+		's/(UNIX)/(1)/g; s/(NOT APPLE)/(0)/g' \
+		"${zlib_directory}/CMakeLists.txt"
 fi
 
 if ! [ -f "${zstd_tarball}" ]; then
@@ -281,6 +313,11 @@ if ! [ -f "${zstd_tarball}" ]; then
 		--directory="$(dirname "${zstd_directory}")" \
 		--extract \
 		--file="${zstd_tarball}"
+	
+	sed \
+		--in-place \
+		's/LANGUAGES C   # M/LANGUAGES C CXX  # M/g' \
+		"${zstd_directory}/build/cmake/CMakeLists.txt"
 fi
 
 if ! [ -f "${coreutils_tarball}" ]; then
@@ -596,8 +633,13 @@ for triplet in "${triplets[@]}"; do
 		extra_configure_flags+=" --with-toolexeclibdir=${toolchain_directory}/${triplet}/lib/"
 	fi
 	
-	if [[ "${CROSS_COMPILE_TRIPLET}" != *'-darwin'* ]]; then
+	if [[ "${CROSS_COMPILE_TRIPLET}" != *'-darwin'* ]] && [[ "${CROSS_COMPILE_TRIPLET}" != *'-mingw32' ]]; then
 		extra_configure_flags+=' --enable-host-bind-now'
+	fi
+	
+	if [[ "${CROSS_COMPILE_TRIPLET}" != *'-mingw32' ]]; then
+		extra_configure_flags+=' --enable-host-pie'
+		extra_configure_flags+=' --enable-host-shared'
 	fi
 	
 	declare CFLAGS_FOR_TARGET="${ccflags} ${linkflags}"
@@ -637,8 +679,6 @@ for triplet in "${triplets[@]}"; do
 		--enable-languages='c,c++' \
 		--enable-plugin \
 		--enable-libstdcxx-time='rt' \
-		--enable-host-pie \
-		--enable-host-shared \
 		--enable-libgomp \
 		--enable-libstdcxx-verbose \
 		--with-specs='%{!Qy: -Qn}' \
@@ -689,12 +729,29 @@ for triplet in "${triplets[@]}"; do
 		cd '../lib'
 	fi
 	
-	ln \
-		--symbolic \
-		--relative \
-		--force \
-		"${toolchain_directory}/libexec/gcc/${triplet}/${gcc_major}/liblto_plugin.so" \
-		"${toolchain_directory}/lib/bfd-plugins"
+	if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+		cp \
+			"${toolchain_directory}/libexec/gcc/${triplet}/${gcc_major}/liblto_plugin${dll}" \
+			"${toolchain_directory}/lib/bfd-plugins"
+	else
+		ln \
+			--symbolic \
+			--relative \
+			--force \
+			"${toolchain_directory}/libexec/gcc/${triplet}/${gcc_major}/liblto_plugin${dll}" \
+			"${toolchain_directory}/lib/bfd-plugins"
+	fi
+	
+	if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+		unlink "${toolchain_directory}/bin/${triplet}-ld${exe}"
+		unlink "${toolchain_directory}/bin/${triplet}-c++${exe}"
+		cp "${toolchain_directory}/bin/${triplet}-ld.bfd${exe}" "${toolchain_directory}/bin/${triplet}-ld${exe}"
+		cp "${toolchain_directory}/bin/${triplet}-g++${exe}" "${toolchain_directory}/bin/${triplet}-c++${exe}"
+	fi
+
+	if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+		replace_symlinks "${toolchain_directory}/${triplet}" || true
+	fi
 done
 
 # Delete libtool files and other unnecessary files GCC installs
@@ -725,36 +782,113 @@ fi
 if ! (( is_native )) && [[ "${CROSS_COMPILE_TRIPLET}" != *'-darwin'* ]]; then
 	[ -d "${toolchain_directory}/lib" ] || mkdir "${toolchain_directory}/lib"
 	
+	declare soname=''
+	
 	# libestdc++
-	declare name=$(realpath $("${cc}" --print-file-name='libestdc++.so'))
+	declare name=$(realpath $("${cc}" --print-file-name="libestdc++${dll}"))
 	
 	# libstdc++
 	if ! [ -f "${name}" ]; then
-		declare name=$(realpath $("${cc}" --print-file-name='libstdc++.so'))
+		declare name=$(realpath $("${cc}" --print-file-name="libstdc++${dll}"))
 	fi
 	
-	declare soname=$("${readelf}" -d "${name}" | grep 'SONAME' | sed --regexp-extended 's/.+\[(.+)\]/\1/g')
+	if [[ "${CROSS_COMPILE_TRIPLET}" != *'-mingw32' ]]; then
+		soname=$("${readelf}" -d "${name}" | grep 'SONAME' | sed --regexp-extended 's/.+\[(.+)\]/\1/g')
+	fi
 	
 	cp "${name}" "${toolchain_directory}/lib/${soname}"
 	
+	if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+		cp "${name}" "${toolchain_directory}/bin/${soname}"
+	fi
+	
 	# libegcc
-	declare name=$(realpath $("${cc}" --print-file-name='libegcc.so'))
+	declare name=$(realpath $("${cc}" --print-file-name="libegcc${dll}"))
 	
 	if ! [ -f "${name}" ]; then
 		# libgcc_s
-		declare name=$(realpath $("${cc}" --print-file-name='libgcc_s.so.1'))
+		declare name=$(realpath $("${cc}" --print-file-name="libgcc_s${dll}.1"))
 	fi
 	
-	declare soname=$("${readelf}" -d "${name}" | grep 'SONAME' | sed --regexp-extended 's/.+\[(.+)\]/\1/g')
+	if ! [ -f "${name}" ]; then
+		declare name=$(realpath $("${cc}" --print-file-name="libgcc_s${dll}"))
+	fi
+	
+	if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+		if ! [ -f "${name}" ]; then
+			declare name=$(realpath $("${cc}" --print-file-name="libgcc_s_seh${dll}"))
+		fi
+		
+		if ! [ -f "${name}" ]; then
+			declare name=$(realpath $("${cc}" --print-file-name="libgcc_s_sjlj${dll}"))
+		fi
+	fi
+	
+	if [[ "${CROSS_COMPILE_TRIPLET}" != *'-mingw32' ]]; then
+		soname=$("${readelf}" -d "${name}" | grep 'SONAME' | sed --regexp-extended 's/.+\[(.+)\]/\1/g')
+	fi
 	
 	cp "${name}" "${toolchain_directory}/lib/${soname}"
+	
+	if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+		cp "${name}" "${toolchain_directory}/bin/${soname}"
+	fi
 	
 	# libatomic
-	declare name=$(realpath $("${cc}" --print-file-name='libatomic.so'))
+	declare name=$(realpath $("${cc}" --print-file-name="libatomic${dll}"))
 	
-	declare soname=$("${readelf}" -d "${name}" | grep 'SONAME' | sed --regexp-extended 's/.+\[(.+)\]/\1/g')
+	if [[ "${CROSS_COMPILE_TRIPLET}" != *'-mingw32' ]]; then
+		soname=$("${readelf}" -d "${name}" | grep 'SONAME' | sed --regexp-extended 's/.+\[(.+)\]/\1/g')
+	fi
 	
 	cp "${name}" "${toolchain_directory}/lib/${soname}"
+	
+	if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+		cp "${name}" "${toolchain_directory}/bin/${soname}"
+	fi
+	
+	declare name=$(realpath $("${cc}" --print-file-name="libiconv${dll}"))
+	
+	if [ -f "${name}" ]; then
+		if [[ "${CROSS_COMPILE_TRIPLET}" != *'-mingw32' ]]; then
+			soname=$("${readelf}" -d "${name}" | grep 'SONAME' | sed --regexp-extended 's/.+\[(.+)\]/\1/g')
+		fi
+		
+		cp "${name}" "${toolchain_directory}/lib/${soname}"
+		
+		if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+			cp "${name}" "${toolchain_directory}/bin/${soname}"
+		fi
+	fi
+	
+	declare name=$(realpath $("${cc}" --print-file-name="libcharset${dll}"))
+	
+	if [ -f "${name}" ]; then
+		if [[ "${CROSS_COMPILE_TRIPLET}" != *'-mingw32' ]]; then
+			soname=$("${readelf}" -d "${name}" | grep 'SONAME' | sed --regexp-extended 's/.+\[(.+)\]/\1/g')
+		fi
+		
+		cp "${name}" "${toolchain_directory}/lib/${soname}"
+		
+		if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+			cp "${name}" "${toolchain_directory}/bin/${soname}"
+		fi
+	fi
+	
+	if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+		declare name=$(realpath $("${cc}" --print-file-name="libwinpthread${dll}"))
+		cp "${name}" "${toolchain_directory}/bin/${soname}"
+	fi
+	
+	if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+		for target in "${triplets[@]}"; do
+			for source in "${toolchain_directory}/"{bin,lib}"/lib"*'.dll' "${toolchain_directory}/bin/zlib1.dll"; do
+				cp "${source}" "${toolchain_directory}/libexec/gcc/${target}/${gcc_major}"
+			done
+		done
+		
+		rm "${toolchain_directory}/lib/lib"*'.'{dll,lib}
+	fi
 fi
 
 mkdir --parent "${share_directory}"
@@ -768,3 +902,13 @@ ln \
 	--relative \
 	"${share_directory}/"* \
 	"${toolchain_directory}/build"
+
+if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
+	while read name; do
+		if [ -f "${name}" ]; then
+			chmod 644 "${name}"
+		elif [ -d "${name}" ]; then
+			chmod 755 "${name}"
+		fi
+	done <<< "$(find "${toolchain_directory}")"
+fi
