@@ -56,8 +56,8 @@ declare -r gcc_directory="${build_directory}/gcc-releases-gcc-${gcc_major}"
 declare -r zlib_tarball="${build_directory}/zlib-ng.tar.gz"
 declare -r zlib_directory="${build_directory}/zlib-ng-develop"
 
-declare -r ccflags='-w -O2'
-declare -r linkflags='-Xlinker -s'
+declare ccflags='-w -O2 -ffunction-sections -fdata-sections'
+declare linkflags='-Xlinker -s'
 
 declare -ra triplets=(
 	'i386-unknown-netbsdelf'
@@ -115,6 +115,33 @@ if [[ "${CROSS_COMPILE_TRIPLET}" = *'-mingw32' ]]; then
 	exe='.exe'
 	dll='.dll'
 	build_nz='0'
+fi
+
+declare -r build="$("${workdir}/submodules/obggcc/tools/config.guess")"
+
+if [ -z "${CROSS_COMPILE_TRIPLET}" ]; then
+	declare -r host="${build}"
+else
+	declare -r host="${CROSS_COMPILE_TRIPLET}"
+fi
+
+if [[ "${host}" = *'-linux-gnu' || "${host}" = *'-linux-musl' || "${host}" = *'-freebsd' ]]; then
+	linkflags+=' -Xlinker -z -Xlinker separate-code -Xlinker --rosegment -Xlinker -z -Xlinker pack-relative-relocs'
+fi
+
+if [[ "${host}" = *'-darwin'* ]]; then
+	linkflags+=' -Xlinker -dead_strip'
+else
+	linkflags+=' -Xlinker --gc-sections'
+fi
+
+if [[ "${host}" = 'x86_64-'* ]]; then
+	ccflags+=' -march=x86-64-v3'
+elif [[ "${host}" = 'i'*'86-'* ]]; then
+	ccflags+=' -march=i686'
+elif [[ "${host}" = 'aarch64-'* && "${host}" != *'-darwin'* ]]; then
+	ccflags+=' -march=armv8.2-a'
+	linkflags+=' -Xlinker -z -Xlinker max-page-size=0x4000'
 fi
 
 function replace_symlinks() {
@@ -404,6 +431,15 @@ sed \
 	"${mpfr_directory}/configure" \
 	"${gmp_directory}/configure"
 
+# Make GCC build-side modules use CXXFLAGS_FOR_BUILD instead of the host
+# CXXFLAGS, which may contain host-specific -march flags.
+if ! grep -q '^[[:space:]]*CXXFLAGS="\$(CXXFLAGS_FOR_BUILD)" \\$' "${gcc_directory}/Makefile.in"; then
+	sed -i \
+		's|^\([[:space:]]*CFLAGS="\$(CFLAGS_FOR_BUILD)" \\\)$|\1\n\tCXXFLAGS="$(CXXFLAGS_FOR_BUILD)" \\|' \
+		"${gcc_directory}/Makefile.in" \
+		"${gcc_directory}/Makefile.tpl"
+fi
+
 # Force GCC and binutils to prefix host tools with the target triplet even in native builds
 sed \
 	--in-place \
@@ -514,13 +550,9 @@ cmake --install "${PWD}" --strip
 
 cd "${coreutils_directory}/build"
 
-CC= CXX= AR= RANLIB= ../configure \
-	--prefix="${build_directory}" \
-	CFLAGS="${ccflags}" \
-	CXXFLAGS="${ccflags}" \
-	LDFLAGS="${linkflags}"
+CC= CXX= AR= RANLIB= ../configure --prefix="${build_directory}"
 
-make all --jobs='1'
+make all --jobs
 make install
 
 [ -d "${zstd_directory}/.build" ] || mkdir "${zstd_directory}/.build"
@@ -584,11 +616,12 @@ for triplet in "${triplets[@]}"; do
 		--enable-lto \
 		--enable-compressed-debug-sections='all' \
 		--enable-default-compressed-debug-sections-algorithm='zstd' \
-		--disable-gprofng \
+		--enable-64-bit-bfd \
 		--disable-default-execstack \
 		--with-sysroot="${toolchain_directory}/${triplet}" \
 		--with-zstd="${toolchain_directory}" \
 		--with-system-zlib \
+		--disable-werror \
 		--without-static-standard-libraries \
 		CFLAGS="-I${toolchain_directory}/include ${ccflags}" \
 		CXXFLAGS="-I${toolchain_directory}/include ${ccflags}" \
