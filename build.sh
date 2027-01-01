@@ -629,6 +629,7 @@ for triplet in "${triplets[@]}"; do
 	
 	make all --jobs
 	make install
+	unset OBGGCC_LTO
 	
 	cd "$(mktemp --directory)"
 	

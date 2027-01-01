@@ -193,6 +193,8 @@ jobs:
             
             export OBGGCC_ARM_MODE='true'
             
+            export OBGGCC_LTO='full'
+            
             export OBGGCC_HOME='/var/tmp/obggcc'
             export PATH="${OBGGCC_HOME}/bin:${PATH}"
             
